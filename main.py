@@ -750,6 +750,9 @@ CYCLE_IDLE = 0
 CYCLE_WAITING_VEHICLE = 1
 CYCLE_WAITING_CLEAR = 2
 CYCLE_COUNTDOWN = 3
+CYCLE_CLOSING = 4
+CYCLE_OBSTACLE_STOPPED = 5
+CYCLE_OBSTACLE_PAUSE = 6
 
 class GateRelay:
     """
@@ -855,8 +858,8 @@ class GateRelay:
 
         elif self.auto_close_state == CYCLE_WAITING_CLEAR:
             if self.sensor_manager.is_barrier_clear():
-                print("[CICLO] Barreira totalmente liberada. Iniciando contagem de 20s...")
-                self.auto_close_timeout_at = ticks_add(agora, 20000)
+                print("[CICLO] Barreira totalmente liberada. Iniciando contagem de 10s...")
+                self.auto_close_timeout_at = ticks_add(agora, 10000)
                 self.auto_close_state = CYCLE_COUNTDOWN
             elif ticks_diff(self.auto_close_timeout_at, agora) <= 0:
                 print("[CICLO] Timeout CRITICO: veiculo na barreira ha mt tempo! Cancelando fechamento.")
@@ -868,9 +871,36 @@ class GateRelay:
                 self.auto_close_timeout_at = ticks_add(agora, 120000)
                 self.auto_close_state = CYCLE_WAITING_CLEAR
             elif ticks_diff(self.auto_close_timeout_at, agora) <= 0:
-                print("[CICLO] Contagem de 20s concluída. Fechando portão...")
+                print("[CICLO] Contagem de 10s concluída. Fechando portão...")
                 self.trigger_close_pulse()
+                self.auto_close_state = CYCLE_CLOSING
+                self.auto_close_timeout_at = ticks_add(agora, 45000)
+
+        elif self.auto_close_state == CYCLE_CLOSING:
+            if not self.sensor_manager.is_barrier_clear():
+                print("[CICLO] SEGURANCA: Obstaculo detectado enquanto fecha! Parando...")
+                self.trigger_close_pulse()  # 1o pulso para parar
+                self.auto_close_state = CYCLE_OBSTACLE_STOPPED
+            elif self.sensor_manager.get_gate_state() == GATE_FECHADO:
+                print("[CICLO] Portão fechou com sucesso.")
                 self.auto_close_state = CYCLE_IDLE
+            elif ticks_diff(self.auto_close_timeout_at, agora) <= 0:
+                print("[CICLO] Timeout de fechamento (45s). Presumindo fechado ou sensor inativo.")
+                self.auto_close_state = CYCLE_IDLE
+
+        elif self.auto_close_state == CYCLE_OBSTACLE_STOPPED:
+            # Aguarda o rele desativar (terminar o 1o pulso) para depois contar 5s de pausa
+            if not self.is_busy:
+                print("[CICLO] Relé liberado. Aguardando pausa de 5s para não dar tranco...")
+                self.auto_close_timeout_at = ticks_add(agora, 5000)
+                self.auto_close_state = CYCLE_OBSTACLE_PAUSE
+
+        elif self.auto_close_state == CYCLE_OBSTACLE_PAUSE:
+            if ticks_diff(self.auto_close_timeout_at, agora) <= 0:
+                print("[CICLO] Pausa concluida. Enviando pulso para reabrir portao...")
+                self.trigger_open(ignore_barrier=True, log_msg="Reabrindo após obstáculo...")
+                self.auto_close_state = CYCLE_WAITING_VEHICLE
+                self.auto_close_timeout_at = ticks_add(agora, 60000)
 
     def _close(self):
         pin_num = self.config.get("relay_pin", 16)
