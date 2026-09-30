@@ -753,6 +753,11 @@ CYCLE_COUNTDOWN = 3
 CYCLE_CLOSING = 4
 CYCLE_OBSTACLE_STOPPED = 5
 CYCLE_OBSTACLE_PAUSE = 6
+CYCLE_OBSTACLE_RELEASE = 7
+
+# Folga entre soltar o pulso de fechar e dar o de parar: sem ela a central
+# enxerga um toque so e nao para.
+OBSTACLE_RELEASE_GAP_MS = 300
 
 class GateRelay:
     """
@@ -794,9 +799,47 @@ class GateRelay:
         print("[CICLO] Aguardando veículo bloquear a barreira...")
 
     def trigger_close_pulse(self):
-        """Apenas um alias para deixar o log mais claro na hora de fechar"""
+        """Manda fechar e passa a vigiar a barreira ate o portao fechar."""
         print("[CICLO] Enviando pulso para fechar...")
-        return self.trigger_open(ignore_barrier=True, log_msg="Fechando portao...")
+        success, message = self.trigger_open(ignore_barrier=True, log_msg="Fechando portao...")
+        if success:
+            self._vigiar_fechamento()
+        return success, message
+
+    def trigger_manual(self):
+        """
+        Pulso do /api/trigger e do /open.
+
+        Com o portao aberto esse pulso e o comando de fechar, entao ele entra
+        na mesma vigilancia da barreira do fechamento automatico.
+        """
+        fechando = (self.sensor_manager is not None
+                    and self.sensor_manager.get_gate_state() == GATE_ABERTO)
+        success, message = self.trigger_open()
+        if success and fechando:
+            print("[CICLO] Pulso manual com portao aberto: vigiando o fechamento...")
+            self._vigiar_fechamento()
+        return success, message
+
+    def _vigiar_fechamento(self):
+        self.auto_close_state = CYCLE_CLOSING
+        self.auto_close_timeout_at = ticks_add(ticks_ms(), 45000)
+
+    def _parar_por_obstaculo(self, agora):
+        """
+        Primeiro pulso da reacao ao obstaculo: o que para o motor.
+
+        Se o pulso de fechar ainda esta ativo, solta o rele antes e da o de
+        parar depois de OBSTACLE_RELEASE_GAP_MS, senao a central veria um
+        toque continuo e seguiria fechando.
+        """
+        if self.is_busy:
+            self._close()
+            self.auto_close_timeout_at = ticks_add(agora, OBSTACLE_RELEASE_GAP_MS)
+            self.auto_close_state = CYCLE_OBSTACLE_RELEASE
+            return
+        self.trigger_open(ignore_barrier=True, log_msg="Parando: obstaculo na barreira")
+        self.auto_close_state = CYCLE_OBSTACLE_STOPPED
 
     def trigger_open(self, duration=None, ignore_barrier=False, log_msg="Abrindo portao..."):
         if self.is_busy:
@@ -829,10 +872,20 @@ class GateRelay:
 
     def update(self):
         """Atualiza estado do pulso e da maquina de fechamento. Chamado a cada volta do loop."""
-        
+        agora = ticks_ms()
+
+        # 0. Seguranca antes de tudo: fechando e a barreira cortou, para ja.
+        # Fica acima do pulso e do is_busy de proposito: o portao ja anda
+        # durante o pulso de fechar. Nao consulta os halls: saindo da posicao
+        # aberta eles ainda dizem "Aberto", e isso nao pode segurar a parada.
+        if self.auto_close_state == CYCLE_CLOSING and not self.sensor_manager.is_barrier_clear():
+            print("[CICLO] SEGURANCA: Obstaculo detectado enquanto fecha! Parando...")
+            self._parar_por_obstaculo(agora)
+            return
+
         # 1. Trata o pulso ativo (alta impedância apos X tempo)
         if self.is_busy and self._close_at is not None:
-            if ticks_diff(self._close_at, ticks_ms()) <= 0:
+            if ticks_diff(self._close_at, agora) <= 0:
                 self._close()
 
         # 2. Trata o ciclo de fechamento automatico
@@ -843,8 +896,6 @@ class GateRelay:
         if self.is_busy:
             return
 
-        agora = ticks_ms()
-
         if self.auto_close_state == CYCLE_WAITING_VEHICLE:
             if not self.sensor_manager.is_barrier_clear():
                 self.auto_close_state = CYCLE_WAITING_CLEAR
@@ -853,8 +904,8 @@ class GateRelay:
                 print("[CICLO] Barreira bloqueada, veículo cruzando...")
             elif ticks_diff(self.auto_close_timeout_at, agora) <= 0:
                 print("[CICLO] Timeout: veículo não cruzou a barreira. Cancelando/Fechando...")
-                self.trigger_close_pulse()
-                self.auto_close_state = CYCLE_IDLE
+                if not self.trigger_close_pulse()[0]:
+                    self.auto_close_state = CYCLE_IDLE
 
         elif self.auto_close_state == CYCLE_WAITING_CLEAR:
             if self.sensor_manager.is_barrier_clear():
@@ -872,21 +923,22 @@ class GateRelay:
                 self.auto_close_state = CYCLE_WAITING_CLEAR
             elif ticks_diff(self.auto_close_timeout_at, agora) <= 0:
                 print("[CICLO] Contagem de 10s concluída. Fechando portão...")
-                self.trigger_close_pulse()
-                self.auto_close_state = CYCLE_CLOSING
-                self.auto_close_timeout_at = ticks_add(agora, 45000)
+                if not self.trigger_close_pulse()[0]:
+                    self.auto_close_state = CYCLE_IDLE
 
         elif self.auto_close_state == CYCLE_CLOSING:
-            if not self.sensor_manager.is_barrier_clear():
-                print("[CICLO] SEGURANCA: Obstaculo detectado enquanto fecha! Parando...")
-                self.trigger_close_pulse()  # 1o pulso para parar
-                self.auto_close_state = CYCLE_OBSTACLE_STOPPED
-            elif self.sensor_manager.get_gate_state() == GATE_FECHADO:
+            # A barreira ja foi olhada no topo do update().
+            if self.sensor_manager.get_gate_state() == GATE_FECHADO:
                 print("[CICLO] Portão fechou com sucesso.")
                 self.auto_close_state = CYCLE_IDLE
             elif ticks_diff(self.auto_close_timeout_at, agora) <= 0:
                 print("[CICLO] Timeout de fechamento (45s). Presumindo fechado ou sensor inativo.")
                 self.auto_close_state = CYCLE_IDLE
+
+        elif self.auto_close_state == CYCLE_OBSTACLE_RELEASE:
+            if ticks_diff(self.auto_close_timeout_at, agora) <= 0:
+                print("[CICLO] Rele solto. Enviando pulso para parar...")
+                self._parar_por_obstaculo(agora)
 
         elif self.auto_close_state == CYCLE_OBSTACLE_STOPPED:
             # Aguarda o rele desativar (terminar o 1o pulso) para depois contar 5s de pausa
@@ -1411,7 +1463,7 @@ class WebServer:
             self._handle_calibrar(client_sock, body)
 
         elif method == "POST" and path == "/api/trigger":
-            success, message = self.relay.trigger_open()
+            success, message = self.relay.trigger_manual()
             self._send_json(client_sock, {"success": success, "message": message},
                             status=200 if success else 400)
         else:
@@ -1485,7 +1537,7 @@ class WebServer:
             self._send_json(client_sock, {"opened": False, "reason": "unauthorized"}, status=401)
             return
 
-        success, message = self.relay.trigger_open()
+        success, message = self.relay.trigger_manual()
         print("[OPEN] Abertura manual do gatehouse:", message)
         self._send_json(client_sock, {"opened": success, "reason": None if success else message},
                         status=200 if success else 409)
