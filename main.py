@@ -77,6 +77,11 @@ DEFAULT_CONFIG = {
     "wifi_power_save_off": 1,
     "relay_pin": 16,
     "gate_open_duration": 5,
+    # Teto de tempo com o portao aberto, em segundos (0 desliga).
+    # Vale para QUALQUER abertura, inclusive as que nao passam por este
+    # sistema — senha, controle, botoeira: o supervisor olha o estado dos
+    # halls, nao quem mandou abrir. Ver GateRelay._supervisionar_aberto.
+    "gate_max_open_seconds": 180,
     "pin_barrier": 2,
     # Os dois halls ficam no MESMO ponto, empilhados, e sao intercambiaveis:
     # o estado sai da contagem de quantos veem ima (ver SensorManager).
@@ -830,6 +835,9 @@ class GateRelay:
         self._close_at = None
         self.auto_close_state = CYCLE_IDLE
         self.auto_close_timeout_at = None
+        # Desde quando o portao esta Aberto sem ninguem cuidando dele.
+        # None = nao esta sendo supervisionado.
+        self._aberto_desde = None
         self.setup_gpio()
 
     def setup_gpio(self):
@@ -941,6 +949,10 @@ class GateRelay:
 
         # 2. Trata o ciclo de fechamento automatico
         if self.auto_close_state == CYCLE_IDLE:
+            # Ninguem esta cuidando do portao: e aqui, e so aqui, que o teto
+            # de tempo aberto vale. Com um ciclo em andamento ele ja e o dono
+            # do fechamento, e dois donos dariam pulso em cima de pulso.
+            self._supervisionar_aberto(agora)
             return
 
         # Nao avança o ciclo enquanto o portão estiver recebendo o pulso (ex: 5 segundos de pulso)
@@ -1004,6 +1016,64 @@ class GateRelay:
                 self.trigger_open(ignore_barrier=True, log_msg="Reabrindo após obstáculo...")
                 self.auto_close_state = CYCLE_WAITING_VEHICLE
                 self.auto_close_timeout_at = ticks_add(agora, 60000)
+
+    def renovar_supervisao_aberto(self):
+        """
+        Reinicia o teto de tempo aberto, sem acionar nada.
+
+        Chamado quando uma tag valida e lida com o portao JA ABERTO: quem tem
+        direito acabou de chegar e vai passar, entao nao faz sentido fechar na
+        cara dele por causa de uma contagem que comecou antes de ele existir.
+
+        De proposito nao mexe no rele nem no ciclo: a resposta ao usuario
+        continua sendo "Portao ja esta aberto!", exatamente como antes desta
+        funcionalidade. So a marca de tempo anda.
+        """
+        if self._aberto_desde is not None:
+            self._aberto_desde = ticks_ms()
+
+    def _supervisionar_aberto(self, agora):
+        """
+        Fecha o portao que ficou aberto tempo demais, nao importa quem abriu.
+
+        O gatilho e o ESTADO, nao o comando: por isso pega abertura por senha,
+        por controle ou por botoeira, que nunca passaram por este firmware.
+
+        Duas condicoes que parecem zelo e sao seguranca:
+
+        1. So age com GATE_ABERTO confirmado. O pulso e um toggle — com o
+           estado desconhecido (`Hall indisponivel`) ou em movimento, pulsar
+           poderia ABRIR um portao fechado, ou inverter o motor no meio do
+           curso. Na duvida, nao toca.
+        2. Com a barreira ocupada, espera. Pulsar ali seria inutil e ruim: o
+           topo do update() cancelaria o fechamento no instante seguinte, e o
+           motor levaria um tranco de ida e volta por nada.
+
+        Nao tem retentativa propria: se o portao nao fechar, o CYCLE_CLOSING
+        estoura, o ciclo volta para IDLE, e a contagem recomeca daqui.
+        """
+        limite = int(self.config.get("gate_max_open_seconds", 180))
+        if not limite or self.sensor_manager is None or self.is_busy:
+            self._aberto_desde = None
+            return
+
+        if self.sensor_manager.get_gate_state() != GATE_ABERTO:
+            self._aberto_desde = None
+            return
+
+        if self._aberto_desde is None:
+            self._aberto_desde = agora
+            return
+
+        if ticks_diff(agora, ticks_add(self._aberto_desde, limite * 1000)) < 0:
+            return
+
+        if not self.sensor_manager.is_barrier_clear():
+            return
+
+        print("[CICLO] Portao aberto ha mais de %ds: fechando." % limite)
+        self._aberto_desde = None
+        self.trigger_close_pulse()
 
     def _close(self):
         pin_num = self.config.get("relay_pin", 16)
@@ -1331,6 +1401,10 @@ class TagManager:
         elif not barrier_clear:
             reason = "Tag válida, mas portão bloqueado: veículo no caminho"
         elif gate_state == GATE_ABERTO:
+            # Nada de pulso aqui: com o portao aberto o pulso seria o comando
+            # de FECHAR, na cara de quem acabou de chegar. A tag so renova o
+            # teto de tempo aberto; a resposta segue identica a de sempre.
+            self.gate_relay.renovar_supervisao_aberto()
             reason = "Acesso concedido. Portão já está aberto!"
         elif gate_state == GATE_MOVIMENTO:
             # Pulso no meio do curso inverte ou trava o motor na maioria das
