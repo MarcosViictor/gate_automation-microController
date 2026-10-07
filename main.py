@@ -1206,6 +1206,11 @@ class ServerClient:
             payload["outbox_overflow_count"] = overflow_count
 
         status, _body = self._post(payload)
+        if status != 200:
+            # Um item que nunca recebe 200 fica na frente da fila para sempre:
+            # sem este log, isso parece "a sincronizacao parou" sem motivo.
+            print("[SYNC] Falhou (status %s) para %s - outbox segue com %s"
+                  % (status, item.get("tag_code"), item.get("id")))
         return status == 200
 
 
@@ -1305,6 +1310,10 @@ class TagManager:
         return self.access_logs
 
 
+# Intervalo entre tentativas de subir o servidor web quando o bind falha.
+WEB_RETRY_MS = 5000
+
+
 class WebServer:
     def __init__(self, config_manager, wifi_manager, sensor_manager, gate_relay, tag_manager, readers=None, port=None):
         self.config = config_manager
@@ -1315,23 +1324,54 @@ class WebServer:
         self.readers = readers or []
         self.port = port if port is not None else self.config.get("web_port", 80)
         self.server_socket = None
+        self.last_error = None
+        self._retry_at = None
 
     def start(self):
+        sock = None
         try:
             addr = socket.getaddrinfo("0.0.0.0", self.port)[0][-1]
-            self.server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            self.server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            self.server_socket.bind(addr)
-            self.server_socket.listen(2)
-            self.server_socket.settimeout(0)
+            sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            sock.bind(addr)
+            sock.listen(2)
+            sock.settimeout(0)
+            self.server_socket = sock
+            self.last_error = None
+            self._retry_at = None
             print("Servidor web na porta", self.port, "- http://%s:%d" % (self.wifi.ip_address, self.port))
         except Exception as exc:
-            print("Erro ao iniciar servidor socket:", exc)
+            # Antes o servidor tentava uma vez so: um bind que falhava no boot
+            # deixava o sistema operando sem web ate alguem reiniciar na mao,
+            # e sem dizer por que. O candidato conhecido e EADDRINUSE depois de
+            # um soft reset, que nao libera o socket da execucao anterior; nao
+            # foi reproduzido aqui, entao o erro vai para o log e para
+            # last_error em vez de a gente presumir qual e.
+            if sock is not None:
+                try:
+                    sock.close()
+                except Exception:
+                    pass
+            self.server_socket = None
+            self.last_error = str(exc)
+            self._retry_at = ticks_add(ticks_ms(), WEB_RETRY_MS)
+            print("Erro ao iniciar servidor socket:", exc,
+                  "- nova tentativa em %ds" % (WEB_RETRY_MS // 1000))
+
+    def stop(self):
+        """Solta a porta para a proxima execucao conseguir fazer o bind."""
+        if self.server_socket is not None:
+            try:
+                self.server_socket.close()
+            except Exception:
+                pass
             self.server_socket = None
 
     def poll(self):
         """Aceita no maximo uma conexao por iteracao, sem bloquear o loop."""
         if self.server_socket is None:
+            if self._retry_at is not None and ticks_diff(ticks_ms(), self._retry_at) >= 0:
+                self.start()
             return
         client_sock = None
         try:
@@ -1698,6 +1738,10 @@ def main():
             time.sleep(0.02)
     except KeyboardInterrupt:
         print("\nEncerrando sistema...")
+    finally:
+        # Sem isto a porta 80 fica presa ate um reset fisico, e o proximo
+        # Run do MicroPico sobe sem servidor web.
+        web_server.stop()
 
 
 if __name__ == "__main__":
