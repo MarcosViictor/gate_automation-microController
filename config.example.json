@@ -11,7 +11,7 @@
     "server_base_url": "http://192.168.0.100:8001",
     "access_path": "/api/raspberry/access",
     "auth_header": "",
-    "server_timeout": 1,
+    "server_timeout": 5,
     "relay_pin": 16,
     "gate_open_duration": 5,
     "pin_barrier": 2,
@@ -33,5 +33,10 @@
     "max_history_size": 100,
     "max_outbox_size": 200,
     "web_port": 80,
-    "open_token": ""
+    "open_token": "",
+    "server_falhas_para_reconectar": 10,
+    "watchdog_ms": 8000,
+    "wifi_power_save_off": 1,
+    "outbox_sync_ms": 10000,
+    "outbox_sync_ms_com_fila": 2000
 }

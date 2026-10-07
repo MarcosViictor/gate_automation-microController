@@ -6,6 +6,11 @@ import time
 import network
 from machine import Pin, UART
 
+try:
+    from machine import WDT
+except ImportError:
+    WDT = None
+
 ticks_ms = time.ticks_ms
 ticks_diff = time.ticks_diff
 ticks_add = time.ticks_add
@@ -54,7 +59,22 @@ DEFAULT_CONFIG = {
     "server_base_url": "http://192.168.0.100:8001",
     "access_path": ACCESS_PATH,
     "auth_header": "",
-    "server_timeout": 1,
+    # 1s era curto demais: o gatehouse responde em ~160ms mas com picos de
+    # 274ms, e sob perda de pacote o retransmite estoura o segundo inteiro.
+    # Cada estouro manda uma tag valida para o caminho offline sem necessidade.
+    "server_timeout": 5,
+    # Depois de N falhas seguidas de HTTP com o Wi-Fi se dizendo conectado,
+    # derruba e reassocia o radio. E o caso em que o isconnected() mente: a
+    # associacao existe mas nao passa trafego, e sem isto o Pico fica preso
+    # nesse estado indefinidamente (ficou 7 dias em 30/09/2026).
+    "server_falhas_para_reconectar": 10,
+    # Watchdog do RP2040. O teto do hardware e ~8,3s; 0 desliga.
+    # Reinicia o Pico se o loop principal travar, inclusive num POST que
+    # pendurou sem timeout. No reset o rele volta para alta impedancia, entao
+    # o portao nao recebe pulso fantasma: ele so para onde esta.
+    "watchdog_ms": 8000,
+    # Power-save do radio desligado por padrao: ver _desligar_power_save.
+    "wifi_power_save_off": 1,
     "relay_pin": 16,
     "gate_open_duration": 5,
     "pin_barrier": 2,
@@ -100,6 +120,12 @@ DEFAULT_CONFIG = {
     "rfid_dedup_seconds": 2,
     "max_history_size": 100,
     "max_outbox_size": 200,
+    # Intervalo do worker da outbox. Com fila acumulada ele aperta o passo:
+    # a 10s por item, 200 passagens levariam mais de meia hora para subir.
+    # Nao desce mais que isso porque cada item e um POST que bloqueia o loop,
+    # e a leitura de tag tem prioridade sobre esvaziar a fila.
+    "outbox_sync_ms": 10000,
+    "outbox_sync_ms_com_fila": 2000,
     # Porta do servidor web. Precisa casar com RASPBERRY_HOST no .env do gatehouse.
     "web_port": 80,
     # Segredo do POST /open vindo do gatehouse (RASPBERRY_SECRET). Vazio = sem auth.
@@ -469,6 +495,7 @@ class WifiManager:
         self.mode = "STA"
         self.wlan = network.WLAN(network.STA_IF)
         self.wlan.active(True)
+        self._desligar_power_save()
         self._aplicar_ip_fixo()
         print("Tentando conectar a rede Wi-Fi:", ssid)
         try:
@@ -479,6 +506,30 @@ class WifiManager:
         self._last_code = None
         self.state = WIFI_ASSOCIANDO
         self._deadline = ticks_add(ticks_ms(), int(self.config.get("wifi_timeout", 30)) * 1000)
+
+    def _desligar_power_save(self):
+        """
+        Mantem o radio acordado.
+
+        O CYW43 do Pico W liga em PM_PERFORMANCE: ele dorme entre beacons e,
+        acordado, perde pacote e responde devagar. Medido nesta instalacao:
+        13% a 62% de perda no ping e latencia de 1,4ms a 909ms. Com isso um
+        POST curto estoura o timeout e a tag cai no modo offline, mesmo com a
+        rede inteira no ar e o `isconnected()` dizendo que esta tudo bem.
+
+        Este portao e alimentado da rede eletrica, nao de bateria, entao nao ha
+        o que economizar. PM_NONE e o valor 0xa11140; usamos a constante quando
+        o firmware a expoe.
+        """
+        if not int(self.config.get("wifi_power_save_off", 1)):
+            return
+        try:
+            pm_none = getattr(network.WLAN, "PM_NONE", 0xa11140)
+            self.wlan.config(pm=pm_none)
+            print("[WIFI] power-save desligado (pm=PM_NONE)")
+        except Exception as exc:
+            # Firmware antigo pode nao aceitar 'pm'. Nao e motivo para nao subir.
+            print("[WIFI] nao foi possivel desligar o power-save:", exc)
 
     def _aplicar_ip_fixo(self):
         """
@@ -1083,6 +1134,10 @@ class ServerClient:
         # Nem todo urequests guarda os headers da resposta. Se nao guardar, o
         # relogio nunca acerta por aqui — avisamos uma vez e seguimos.
         self._avisou_sem_headers = False
+        # Falhas seguidas de requisicao. Zera em qualquer resposta HTTP, mesmo
+        # 4xx/5xx: o que se mede aqui e "a rede entrega", nao "o servidor
+        # concorda". Quem le isso e o loop principal, para reassociar o radio.
+        self.falhas_seguidas = 0
 
     def _endpoint(self):
         base = self.config.get("server_base_url", DEFAULT_CONFIG["server_base_url"])
@@ -1102,6 +1157,7 @@ class ServerClient:
         res = None
         try:
             res = self._enviar(payload, headers)
+            self.falhas_seguidas = 0
             self._acertar_relogio(res)
             status = res.status_code
             try:
@@ -1110,7 +1166,10 @@ class ServerClient:
                 body = None
             return status, body
         except Exception as exc:
-            print("[SERVER] Falha na requisicao:", exc)
+            self.falhas_seguidas += 1
+            print("[SERVER] Falha na requisicao:", exc,
+                  "(%d seguida%s)" % (self.falhas_seguidas,
+                                      "s" if self.falhas_seguidas > 1 else ""))
             return 0, None
         finally:
             # urequests so devolve o socket no close(); sem isso o Pico vaza socket
@@ -1252,7 +1311,9 @@ class TagManager:
             if self.storage_manager and self.storage_manager.is_tag_authorized_offline(tag_code):
                 authorized = True
                 reason = "Autorizado em modo offline (historico local)"
-                self.storage_manager.add_to_outbox(tag_code, source=source)
+                self.storage_manager.add_to_outbox(
+                    tag_code, source=source, direction=direction,
+                    timestamp=self.relogio.agora_unix() if self.relogio else None)
             else:
                 authorized = False
                 reason = "Servidor indisponivel e tag nao autorizada no historico local"
@@ -1703,10 +1764,22 @@ def main():
     diagnostico(config, wifi, web_server, readers)
 
     last_sync = ticks_ms()
-    sync_interval = 10000
+
+    wdt = None
+    wdt_ms = int(config.get("watchdog_ms", 8000))
+    if wdt_ms and WDT is not None:
+        try:
+            # O RP2040 satura em ~8,3s; pedir mais levanta excecao.
+            wdt = WDT(timeout=min(wdt_ms, 8300))
+            print("[WDT] watchdog armado em", min(wdt_ms, 8300), "ms")
+        except Exception as exc:
+            print("[WDT] nao foi possivel armar o watchdog:", exc)
 
     try:
         while True:
+            if wdt is not None:
+                wdt.feed()
+
             for leitor in readers:
                 tag_code = leitor.poll()
                 if tag_code:
@@ -1723,6 +1796,10 @@ def main():
             web_server.poll()
 
             # Worker de sincronizacao da outbox.
+            com_fila = bool(storage_manager and storage_manager.get_outbox())
+            sync_interval = int(config.get(
+                "outbox_sync_ms_com_fila" if com_fila else "outbox_sync_ms",
+                2000 if com_fila else 10000))
             if ticks_diff(ticks_ms(), last_sync) > sync_interval:
                 last_sync = ticks_ms()
                 if wifi.mode == "STA" and wifi.is_connected and storage_manager:
@@ -1734,6 +1811,17 @@ def main():
                             storage_manager.remove_from_outbox([item.get("id")])
                             if overflow > 0:
                                 storage_manager.reset_overflow_count()
+
+                    # Associacao de pe que nao passa trafego: o isconnected()
+                    # diz "conectado" e nada sai. Reassociar e a unica saida
+                    # que o Pico tem sozinho, e e o que faltava para ele nao
+                    # ficar dias parado esperando uma rede que nunca volta.
+                    limite = int(config.get("server_falhas_para_reconectar", 10))
+                    if limite and server_client.falhas_seguidas >= limite:
+                        print("[WIFI] %d falhas seguidas de HTTP com o radio"
+                              " conectado: reassociando." % server_client.falhas_seguidas)
+                        server_client.falhas_seguidas = 0
+                        wifi.reconfigurado()
 
             time.sleep(0.02)
     except KeyboardInterrupt:

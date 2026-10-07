@@ -125,24 +125,36 @@ class StorageManager:
 
     # --- GERENCIAMENTO DA OUTBOX (FILA OFFLINE) ---
 
-    def add_to_outbox(self, tag_code, source="RFID", timestamp=None):
+    def add_to_outbox(self, tag_code, source="RFID", timestamp=None, direction="entrada"):
         """
         Adiciona uma passagem de tag realizada offline na outbox.
         Não descarta registros antigos se estiver cheia; incrementa overflow_count.
+
+        `direction` precisa ser gravada aqui: sem ela, toda saída feita offline
+        chegava ao servidor como "entrada", porque o reenvio usa o default.
+
+        `timestamp` é o epoch Unix real (do Relogio), ou None quando o relógio
+        ainda não foi acertado. Não cai mais para time.time(): esse é o contador
+        desde o boot e carimbava as passagens em 2021, o que é pior que admitir
+        que a hora é desconhecida num registro de acesso.
         """
         tag_code = str(tag_code).strip()
-        now = timestamp if timestamp is not None else time.time()
 
         if len(self.outbox) >= self.max_outbox_size:
             self.overflow_count += 1
             print(f"[STORAGE] ALERTA: Outbox cheia ({len(self.outbox)} itens). Item nao inserido! Overflow total: {self.overflow_count}")
             return False
 
+        # O id antigo era "{segundos}_{tag}" e colidia entre duas leituras da
+        # mesma tag no mesmo segundo — e a remocao por id apagava as duas.
+        # O contador desempata; ticks_ms entra para sobreviver a reboot.
+        self._seq = getattr(self, "_seq", 0) + 1
         entry = {
-            "id": f"{now}_{tag_code}",
+            "id": f"{timestamp}_{time.ticks_ms()}_{self._seq}_{tag_code}",
             "tag_code": tag_code,
             "source": source,
-            "timestamp": now,
+            "direction": direction,
+            "timestamp": timestamp,
             "attempts": 0
         }
 
