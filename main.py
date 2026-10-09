@@ -1088,12 +1088,36 @@ class GateRelay:
             self._close_at = None
             self.is_busy = False
 
+    def _segundos_ate(self, prazo, agora):
+        """Segundos inteiros que faltam ate o prazo (arredonda para cima, nunca negativo)."""
+        return max(0, (ticks_diff(prazo, agora) + 999) // 1000)
+
     def get_status(self):
+        agora = ticks_ms()
+
+        # Contagem da etapa atual do fechamento automatico. Sem ciclo nao ha prazo, e
+        # parado por obstaculo o prazo guardado e o da etapa anterior (espera o rele soltar).
+        cycle_seconds = None
+        if (self.auto_close_state not in (CYCLE_IDLE, CYCLE_OBSTACLE_STOPPED)
+                and self.auto_close_timeout_at is not None):
+            cycle_seconds = self._segundos_ate(self.auto_close_timeout_at, agora)
+
+        # O teto de tempo aberto so vale sem ciclo (ver update); com ciclo o
+        # _aberto_desde fica parado no valor antigo e nao deve aparecer.
+        open_for = None
+        if self.auto_close_state == CYCLE_IDLE and self._aberto_desde is not None:
+            open_for = max(0, ticks_diff(agora, self._aberto_desde) // 1000)
+
         return {
             "is_busy": self.is_busy,
             "relay_pin": self.config.get("relay_pin", 16),
             "gate_open_duration": self.config.get("gate_open_duration", 5),
             "last_status": self.last_action_status,
+            # Lidos pela tela Portaria do gatehouse (GateStatus::fromPico).
+            "cycle_stage": self.auto_close_state,
+            "cycle_seconds": cycle_seconds,
+            "open_for_seconds": open_for,
+            "max_open_seconds": int(self.config.get("gate_max_open_seconds", 180)),
         }
 
 
