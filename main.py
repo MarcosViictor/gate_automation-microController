@@ -1354,6 +1354,9 @@ class ServerClient:
             "direction": item.get("direction", "entrada"),
             "offline_timestamp": item.get("timestamp"),
             "offline_pass": True,
+            # Chave do evento: se a confirmacao se perder e o item for reenviado,
+            # o gatehouse reconhece o registro e nao o duplica.
+            "event_id": item.get("id"),
         }
         if overflow_count > 0:
             payload["outbox_overflow_count"] = overflow_count
@@ -1378,11 +1381,14 @@ class TagManager:
         self.access_logs = []
         self.max_logs = 50
         self.last_authorized_time = 0
+        # Numera os logs para quem coleta /api/tags juntar leituras sem repetir (zera no boot).
+        self._seq = 0
 
     def process_tag(self, tag_code, source="RFID", direction="entrada"):
         tag_code = str(tag_code).strip()
         if not tag_code:
             return {"authorized": False, "reason": "Código de tag inválido"}
+        inicio = ticks_ms()
 
         is_valid, server_info, status_type = self.server_client.check_tag(tag_code, direction=direction)
         authorized = False
@@ -1456,7 +1462,11 @@ class TagManager:
             "reason": reason,
             "mode": mode,
             "server_status": server_info.get("status", 0),
+            # Da tag aceita ao comando do rele: consulta ao Fog (ou ao cache) mais a decisao.
+            "latency_ms": ticks_diff(ticks_ms(), inicio),
+            "seq": self._seq + 1,
         }
+        self._seq += 1
         self.add_log(log_entry)
         return log_entry
 
@@ -1617,6 +1627,9 @@ class WebServer:
                 "readers": [r.get_status() for r in self.readers],
                 "wifi": self.wifi.get_status(),
                 "relay": self.relay.get_status(),
+                "outbox": ({"pendentes": len(self.tags.storage_manager.get_outbox()),
+                            "excedentes": self.tags.storage_manager.get_overflow_count()}
+                           if getattr(self.tags, "storage_manager", None) else None),
                 "relogio": (self.tags.relogio.get_status()
                             if getattr(self.tags, "relogio", None) else
                             {"sincronizado": False, "agora_unix": None}),
