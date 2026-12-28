@@ -811,6 +811,10 @@ CYCLE_OBSTACLE_STOPPED = 5
 CYCLE_OBSTACLE_PAUSE = 6
 CYCLE_OBSTACLE_RELEASE = 7
 
+# Teto do "manter aberto" pedido pelo gatehouse (POST /api/hold). O pedido tem
+# validade curta e e renovado a cada minuto: servidor fora do ar = ele vence.
+MANTER_ABERTO_MAX_S = 300
+
 # Folga entre soltar o pulso de fechar e dar o de parar: sem ela a central
 # enxerga um toque so e nao para.
 OBSTACLE_RELEASE_GAP_MS = 300
@@ -838,6 +842,8 @@ class GateRelay:
         # Desde quando o portao esta Aberto sem ninguem cuidando dele.
         # None = nao esta sendo supervisionado.
         self._aberto_desde = None
+        # Ate quando o gatehouse pediu para nao fechar sozinho. None = sem pedido.
+        self._manter_ate = None
         self.setup_gpio()
 
     def setup_gpio(self):
@@ -877,8 +883,27 @@ class GateRelay:
         success, message = self.trigger_open()
         if success and fechando:
             print("[CICLO] Pulso manual com portao aberto: vigiando o fechamento...")
+            # Mandaram fechar: o "manter aberto" acaba aqui, senao seguraria
+            # aberto o portao da proxima tag.
+            self._manter_ate = None
             self._vigiar_fechamento()
         return success, message
+
+    def manter_aberto(self, segundos):
+        """
+        Suspende o fechamento automatico por alguns segundos (janela agendada).
+
+        Nao aciona o rele nem interrompe um fechamento em curso, e a reacao a
+        obstaculo continua valendo. 0 cancela. Devolve os segundos aceitos.
+        """
+        segundos = max(0, min(int(segundos), MANTER_ABERTO_MAX_S))
+        self._manter_ate = ticks_add(ticks_ms(), segundos * 1000) if segundos else None
+        return segundos
+
+    def _mantendo_aberto(self, agora):
+        if self._manter_ate is not None and ticks_diff(self._manter_ate, agora) <= 0:
+            self._manter_ate = None
+        return self._manter_ate is not None
 
     def _vigiar_fechamento(self):
         self.auto_close_state = CYCLE_CLOSING
@@ -942,6 +967,8 @@ class GateRelay:
             self._parar_por_obstaculo(agora)
             return
 
+        mantendo = self._mantendo_aberto(agora)
+
         # 1. Trata o pulso ativo (alta impedância apos X tempo)
         if self.is_busy and self._close_at is not None:
             if ticks_diff(self._close_at, agora) <= 0:
@@ -952,11 +979,22 @@ class GateRelay:
             # Ninguem esta cuidando do portao: e aqui, e so aqui, que o teto
             # de tempo aberto vale. Com um ciclo em andamento ele ja e o dono
             # do fechamento, e dois donos dariam pulso em cima de pulso.
-            self._supervisionar_aberto(agora)
+            if mantendo:
+                self._aberto_desde = None
+            else:
+                self._supervisionar_aberto(agora)
             return
 
         # Nao avança o ciclo enquanto o portão estiver recebendo o pulso (ex: 5 segundos de pulso)
         if self.is_busy:
+            return
+
+        # Janela agendada: o ciclo da tag nao fecha. Quando o pedido vencer, o
+        # teto de tempo aberto assume a partir do zero.
+        if mantendo and self.auto_close_state in (
+                CYCLE_WAITING_VEHICLE, CYCLE_WAITING_CLEAR, CYCLE_COUNTDOWN):
+            print("[CICLO] Mantendo aberto a pedido do gatehouse: ciclo encerrado.")
+            self.auto_close_state = CYCLE_IDLE
             return
 
         if self.auto_close_state == CYCLE_WAITING_VEHICLE:
@@ -1118,6 +1156,9 @@ class GateRelay:
             "cycle_seconds": cycle_seconds,
             "open_for_seconds": open_for,
             "max_open_seconds": int(self.config.get("gate_max_open_seconds", 180)),
+            # 0 = sem pedido. A presenca da chave diz ao gatehouse que ha /api/hold.
+            "hold_seconds": (self._segundos_ate(self._manter_ate, agora)
+                             if self._manter_ate is not None else 0),
         }
 
 
@@ -1621,6 +1662,9 @@ class WebServer:
         elif method == "POST" and path == "/open":
             self._handle_open(client_sock, auth, body)
 
+        elif method == "POST" and path == "/api/hold":
+            self._handle_hold(client_sock, auth, body)
+
         elif method == "GET" and path == "/api/status":
             self._send_json(client_sock, {
                 "sensors": self.sensors.get_all_status(),
@@ -1738,13 +1782,32 @@ class WebServer:
             "wifi_static_ip", "wifi_subnet_mask", "wifi_gateway", "wifi_dns",
         ))
 
+    def _autorizado(self, auth):
+        token = self.config.get("open_token", "")
+        return not token or auth == token
+
+    def _handle_hold(self, client_sock, auth, body):
+        """
+        Janela agendada do SB Gatehouse: nao fechar sozinho por N segundos.
+            POST /api/hold  {"seconds": 150}  ->  200 {"hold_seconds": 150}
+        """
+        if not self._autorizado(auth):
+            print("[HOLD] Recusado: token invalido")
+            self._send_json(client_sock, {"reason": "unauthorized"}, status=401)
+            return
+        try:
+            segundos = self.relay.manter_aberto(json.loads(body)["seconds"])
+        except (ValueError, KeyError, TypeError):
+            self._send_json(client_sock, {"reason": "seconds invalido"}, status=400)
+            return
+        self._send_json(client_sock, {"hold_seconds": segundos})
+
     def _handle_open(self, client_sock, auth, body):
         """
         Abertura manual comandada pelo SB Gatehouse (ADR 0011).
             POST /open  {"portaria": 1}  ->  200 {"opened": true}
         """
-        token = self.config.get("open_token", "")
-        if token and auth != token:
+        if not self._autorizado(auth):
             print("[OPEN] Recusado: token invalido")
             self._send_json(client_sock, {"opened": False, "reason": "unauthorized"}, status=401)
             return
