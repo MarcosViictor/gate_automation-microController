@@ -39,5 +39,6 @@
     "wifi_power_save_off": 1,
     "outbox_sync_ms": 10000,
     "outbox_sync_ms_com_fila": 2000,
-    "gate_max_open_seconds": 180
+    "gate_max_open_seconds": 180,
+    "automation_enabled": 1
 }

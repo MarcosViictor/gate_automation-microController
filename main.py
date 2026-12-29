@@ -82,6 +82,9 @@ DEFAULT_CONFIG = {
     # sistema — senha, controle, botoeira: o supervisor olha o estado dos
     # halls, nao quem mandou abrir. Ver GateRelay._supervisionar_aberto.
     "gate_max_open_seconds": 180,
+    # 0 = so o acionamento manual pulsa (POST /api/automation, SBS-4686). Fica na
+    # config para sobreviver a reinicio no meio de um evento.
+    "automation_enabled": 1,
     "pin_barrier": 2,
     # Os dois halls ficam no MESMO ponto, empilhados, e sao intercambiaveis:
     # o estado sai da contagem de quantos veem ima (ver SensorManager).
@@ -854,6 +857,24 @@ class GateRelay:
         except Exception as exc:
             print("Erro ao configurar GPIO do rele:", exc)
 
+    def automacao_ligada(self):
+        return bool(self.config.get("automation_enabled", 1))
+
+    def definir_automacao(self, ligada):
+        """
+        Liga ou desliga todo pulso que nao seja manual (eventos, SBS-4686).
+
+        Desligar abandona o ciclo em andamento, inclusive a reacao a obstaculo:
+        com gente passando, qualquer pulso pode fechar o portao. O pulso ja
+        iniciado termina no prazo. Religar nao pulsa: os tempos contam do zero.
+        Devolve False se a config nao foi gravada.
+        """
+        gravou = self.config.update({"automation_enabled": int(ligada)})
+        self._aberto_desde = None
+        if not ligada:
+            self.auto_close_state = CYCLE_IDLE
+        return gravou
+
     def start_auto_close_cycle(self):
         """Inicia o ciclo de monitoramento do veículo após autorização da tag."""
         if not self.sensor_manager:
@@ -897,6 +918,8 @@ class GateRelay:
         veiculo. Por isso, diferente da tag, hall indisponivel tambem recusa.
         Devolve None se abriu, ou o motivo da recusa que o gatehouse conhece.
         """
+        if not self.automacao_ligada():
+            return "automation_off"
         # A reacao a obstaculo ainda vai dar os proprios pulsos: um a mais inverteria o portao.
         if self.is_busy or self.auto_close_state in (
                 CYCLE_OBSTACLE_RELEASE, CYCLE_OBSTACLE_STOPPED, CYCLE_OBSTACLE_PAUSE):
@@ -933,6 +956,8 @@ class GateRelay:
         return self._manter_ate is not None
 
     def _vigiar_fechamento(self):
+        if not self.automacao_ligada():
+            return
         self.auto_close_state = CYCLE_CLOSING
         self.auto_close_timeout_at = ticks_add(ticks_ms(), 45000)
 
@@ -1118,7 +1143,7 @@ class GateRelay:
         estoura, o ciclo volta para IDLE, e a contagem recomeca daqui.
         """
         limite = int(self.config.get("gate_max_open_seconds", 180))
-        if not limite or self.sensor_manager is None or self.is_busy:
+        if not limite or not self.automacao_ligada() or self.sensor_manager is None or self.is_busy:
             self._aberto_desde = None
             return
 
@@ -1496,6 +1521,8 @@ class TagManager:
         if not authorized:
             if not reason:
                 reason = "Tag não autorizada pelo servidor local"
+        elif not self.gate_relay.automacao_ligada():
+            reason = "Acesso concedido. Automação desligada: portão não acionado."
         elif not barrier_clear:
             reason = "Tag válida, mas portão bloqueado: veículo no caminho"
         elif gate_state == GATE_ABERTO:
@@ -1695,12 +1722,16 @@ class WebServer:
         elif method == "POST" and path == "/api/hold":
             self._handle_hold(client_sock, auth, body)
 
+        elif method == "POST" and path == "/api/automation":
+            self._handle_automation(client_sock, auth, body)
+
         elif method == "GET" and path == "/api/status":
             self._send_json(client_sock, {
                 "sensors": self.sensors.get_all_status(),
                 "readers": [r.get_status() for r in self.readers],
                 "wifi": self.wifi.get_status(),
                 "relay": self.relay.get_status(),
+                "automation": {"enabled": self.relay.automacao_ligada()},
                 "outbox": ({"pendentes": len(self.tags.storage_manager.get_outbox()),
                             "excedentes": self.tags.storage_manager.get_overflow_count()}
                            if getattr(self.tags, "storage_manager", None) else None),
@@ -1721,6 +1752,9 @@ class WebServer:
                 for masked in ("wifi_password", "open_token"):
                     if payload.get(masked) == "******":
                         del payload[masked]
+                # So o /api/automation muda isto: um formulario aberto antes do
+                # evento religaria a automacao ao salvar.
+                payload.pop("automation_enabled", None)
                 antes = self._chaves_de_rede()
                 self.config.update(payload)
                 # Mudou a rede? Tenta agora — inclusive para sair do modo AP,
@@ -1831,6 +1865,28 @@ class WebServer:
             self._send_json(client_sock, {"reason": "seconds invalido"}, status=400)
             return
         self._send_json(client_sock, {"hold_seconds": segundos})
+
+    def _handle_automation(self, client_sock, auth, body):
+        """
+        Automacao do rele, comandada pelo SB Gatehouse (SBS-4686).
+            POST /api/automation  {"enabled": false}  ->  200 {"enabled": false}
+        """
+        if not self._autorizado(auth):
+            print("[AUTOMACAO] Recusado: token invalido")
+            self._send_json(client_sock, {"reason": "unauthorized"}, status=401)
+            return
+        try:
+            ligada = json.loads(body)["enabled"]
+            if not isinstance(ligada, bool):
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            self._send_json(client_sock, {"reason": "enabled invalido"}, status=400)
+            return
+        gravou = self.relay.definir_automacao(ligada)
+        print("[AUTOMACAO]", "ligada" if ligada else "desligada", "" if gravou else "(NAO gravou)")
+        # Sem gravar, um reinicio desfaria o comando: responde erro e o gatehouse tenta de novo.
+        self._send_json(client_sock, {"enabled": ligada} if gravou else {"reason": "save_error"},
+                        status=200 if gravou else 500)
 
     def _handle_open(self, client_sock, auth, body):
         """
