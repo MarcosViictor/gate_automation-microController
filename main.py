@@ -889,6 +889,33 @@ class GateRelay:
             self._vigiar_fechamento()
         return success, message
 
+    def open_if_closed(self):
+        """
+        Abre pela placa lida na camera, so com o portao comprovadamente fechado.
+
+        O pulso alterna o portao: fora de Fechado ele poderia fechar sobre o
+        veiculo. Por isso, diferente da tag, hall indisponivel tambem recusa.
+        Devolve None se abriu, ou o motivo da recusa que o gatehouse conhece.
+        """
+        # A reacao a obstaculo ainda vai dar os proprios pulsos: um a mais inverteria o portao.
+        if self.is_busy or self.auto_close_state in (
+                CYCLE_OBSTACLE_RELEASE, CYCLE_OBSTACLE_STOPPED, CYCLE_OBSTACLE_PAUSE):
+            return "busy"
+        estado = self.sensor_manager.get_gate_state()
+        if estado == GATE_ABERTO:
+            self.renovar_supervisao_aberto()
+            return "already_open"
+        if estado == GATE_MOVIMENTO:
+            return "in_motion"
+        if estado != GATE_FECHADO:
+            return "sensor_fault"
+        if not self.sensor_manager.is_barrier_clear():
+            return "blocked"
+        if not self.trigger_open()[0]:
+            return "relay_error"
+        self.start_auto_close_cycle()
+        return None
+
     def manter_aberto(self, segundos):
         """
         Suspende o fechamento automatico por alguns segundos (janela agendada).
@@ -1662,6 +1689,9 @@ class WebServer:
         elif method == "POST" and path == "/open":
             self._handle_open(client_sock, auth, body)
 
+        elif method == "POST" and path == "/api/open-if-closed":
+            self._handle_open_if_closed(client_sock, auth)
+
         elif method == "POST" and path == "/api/hold":
             self._handle_hold(client_sock, auth, body)
 
@@ -1816,6 +1846,22 @@ class WebServer:
         print("[OPEN] Abertura manual do gatehouse:", message)
         self._send_json(client_sock, {"opened": success, "reason": None if success else message},
                         status=200 if success else 409)
+
+    def _handle_open_if_closed(self, client_sock, auth):
+        """
+        Abertura pela placa, comandada pelo SB Gatehouse (SBS-5092). O corpo e ignorado.
+            POST /api/open-if-closed  ->  200 {"opened": false, "reason": "already_open"}
+        """
+        if not self._autorizado(auth):
+            print("[PLACA] Recusado: token invalido")
+            self._send_json(client_sock, {"opened": False, "reason": "unauthorized"}, status=401)
+            return
+
+        motivo = self.relay.open_if_closed()
+        print("[PLACA] Abertura pela placa:", motivo or "aberto")
+        # Recusa prevista e 200; so a falha do rele e erro.
+        self._send_json(client_sock, {"opened": motivo is None, "reason": motivo},
+                        status=409 if motivo == "relay_error" else 200)
 
     # --- respostas ---
 

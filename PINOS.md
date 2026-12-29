@@ -78,6 +78,9 @@ de escolher. O acionamento por tag segue liberado nesse caso.
 O pulso manual (`/api/trigger` e `/open`) ignora os fins de curso de propósito:
 com o portão aberto, o pulso é o comando de fechar. Só a barreira o bloqueia.
 
+Já a abertura pela placa (`/api/open-if-closed`) só pulsa com os dois halls
+confirmando o portão fechado e com a barreira livre; em qualquer outro caso, recusa.
+
 ## Restrição das UARTs (RP2040)
 
 Os pinos dos leitores não são livres — o silício amarra cada UART a poucos pinos:
